@@ -1,76 +1,118 @@
 # Skills
 
-Skills are reusable, LLM-readable workflow definitions stored as `SKILL.md` files. They encode complex multi-step analytical processes — like DCF valuation — as structured Markdown that the agent follows at runtime.
+Skills are one of Dexter's most powerful features. They allow complex, multi-step analytical workflows — like a full DCF valuation — to be defined in plain Markdown and executed by the agent at runtime. This document explains how skills work, how to use them, and how to create your own.
 
 ---
 
-## Why Skills?
+## What Problem Do Skills Solve?
 
-Without skills, complex workflows would need to be embedded directly in the system prompt (inflating it for every query) or hard-coded in TypeScript. Skills solve both problems:
+Imagine you want Dexter to always perform a rigorous DCF (Discounted Cash Flow) valuation whenever someone asks "what is this company worth?" A DCF involves many steps:
 
-- **Lazy loading**: Skill instructions are only sent to the LLM when the skill is invoked.
-- **User-overridable**: Users can override any built-in skill by placing a `SKILL.md` with the same name in `~/.dexter/skills/` or `./.dexter/skills/`.
-- **Version-controlled workflows**: Changing a DCF methodology is a Markdown edit, not a code change.
-- **Self-documenting**: The SKILL.md format is readable by both humans and machines.
+1. Gather 5 years of free cash flow data
+2. Calculate the FCF growth rate (with multiple cross-validation methods)
+3. Look up an appropriate WACC for the sector
+4. Project FCFs forward 5 years with decay
+5. Calculate terminal value
+6. Discount everything back to present value
+7. Adjust for net debt to get equity value
+8. Build a sensitivity analysis table
+9. Run validation checks
+
+That's too complex to embed in every system prompt (it would inflate costs for every query, even ones that don't need a valuation). And hard-coding this logic in TypeScript would make it inflexible — every methodology change would require a code deployment.
+
+**Skills solve this with lazy loading**: The instructions are stored in a Markdown file. They're only sent to the LLM when the skill is actually invoked. The LLM reads the instructions as if it's receiving a task brief, then executes the steps using its available tools.
+
+---
+
+## Why Skills Are Better Than Hard-Coded Logic
+
+| Approach | Pros | Cons |
+|---|---|---|
+| Hard-code in TypeScript | Fast, deterministic | Inflexible; requires developer to change; not readable by non-coders |
+| Always in system prompt | Available immediately | Bloats every prompt; expensive for simple queries |
+| **Skills (lazy Markdown)** | **Flexible, user-overridable, readable, zero overhead when not used** | **Requires the LLM to follow instructions faithfully** |
 
 ---
 
 ## SKILL.md Format
 
-Every skill file uses YAML frontmatter followed by Markdown instructions:
+Every skill is a single file named `SKILL.md` with YAML frontmatter followed by Markdown:
 
 ```markdown
 ---
 name: dcf-valuation
 description: Performs discounted cash flow (DCF) valuation analysis to estimate
-             intrinsic value per share. Triggers when user asks for fair value,
-             intrinsic value, DCF, valuation…
+             intrinsic value per share. Use this skill when the user asks for
+             fair value, intrinsic value, DCF analysis, what is this company worth,
+             price target, whether a stock is undervalued or overvalued.
 ---
 
 # DCF Valuation Skill
 
-## Workflow Checklist
-…
+## Overview
+This skill performs a rigorous 8-step DCF valuation...
+
+## Step 1: Gather Financial Data
+Call `financial_search` to retrieve:
+- 5 years of annual free cash flow statements
+- Current financial metrics (market cap, EV, ROIC, D/E ratio)
+- Balance sheet (debt, cash, shares outstanding)
+...
 ```
 
-**Frontmatter fields**:
+### Frontmatter Fields
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `name` | string | ✓ | Unique skill identifier (used as the `skill` argument) |
-| `description` | string | ✓ | Shown in the system prompt; LLM uses this to decide when to invoke |
+| `name` | string | ✓ | Unique identifier. Must be slug-like: lowercase, hyphens. Used as the `skill` argument when invoking. |
+| `description` | string | ✓ | Shown in the system prompt. The LLM reads this to decide whether to invoke the skill. Make it specific about trigger words. |
 
-The Markdown body is the skill instructions — any valid Markdown. It can include tables, code blocks, checklists, and relative links to supporting files.
+**Only the `name` and `description`** are loaded at startup (into the system prompt). The full Markdown body is only loaded when the skill is actually invoked — this is the "lazy loading" that keeps costs down.
+
+The Markdown body can use any valid Markdown: headers, bullet lists, numbered steps, tables, code blocks, and links to supporting files.
 
 ---
 
-## Skill Sources and Override Precedence
+## How Skill Discovery Works
 
-Skills are discovered from three source tiers (lowest priority first):
+Skills are discovered from three locations, in order of increasing priority:
 
 ```
-1. builtin   — src/skills/  (shipped with Dexter)
-2. user      — ~/.dexter/skills/  (user-global overrides)
-3. project   — ./.dexter/skills/  (project-local overrides)
+Priority 1 (lowest): Built-in skills
+  Location: src/skills/
+  What: Shipped with Dexter source code
+  Example: src/skills/dcf/SKILL.md
+
+Priority 2: User-global skills
+  Location: ~/.dexter/skills/
+  What: Your personal skills, available in all projects
+  Example: ~/.dexter/skills/peer-comparison/SKILL.md
+
+Priority 3 (highest): Project skills
+  Location: ./.dexter/skills/   (current working directory)
+  What: Skills specific to this project/company
+  Example: .dexter/skills/dcf/SKILL.md  ← overrides the built-in DCF
 ```
 
-When two skills share the same `name`, the later source wins. This lets users customise the DCF methodology without forking the repository.
+**Override behaviour**: If two skills share the same `name`, the higher-priority source wins. This lets you customise Dexter's DCF methodology for your own investment approach without forking the repository — just create `.dexter/skills/dcf/SKILL.md` with your version.
 
 ---
 
 ## Skill Loader (`src/skills/loader.ts`)
 
-Parses a `SKILL.md` file using [`gray-matter`](https://github.com/jonschlinkert/gray-matter):
+Parses a `SKILL.md` file using [`gray-matter`](https://github.com/jonschlinkert/gray-matter), a library that separates YAML frontmatter from Markdown content:
 
 ```typescript
 export function parseSkillFile(content: string, path: string, source: SkillSource): Skill {
   const { data, content: instructions } = matter(content);
+  // data = { name: 'dcf-valuation', description: '...' }
+  // instructions = the Markdown body after the --- separator
   return {
     name: data.name,
     description: data.description,
-    path,
-    source,
-    instructions,  // Markdown body (everything after the frontmatter)
+    path,            // Absolute file path — used for relative link resolution
+    source,          // 'builtin', 'user', or 'project'
+    instructions,    // The full Markdown body
   };
 }
 ```
@@ -79,7 +121,7 @@ export function parseSkillFile(content: string, path: string, source: SkillSourc
 
 ## Skill Registry (`src/skills/registry.ts`)
 
-`discoverSkills()` scans all three source directories for `SKILL.md` files and returns a list of `SkillMetadata` (name + description, no instructions):
+`discoverSkills()` scans all three source directories for `SKILL.md` files. It returns `SkillMetadata` objects — just the name and description, **not** the full instructions:
 
 ```typescript
 interface SkillMetadata {
@@ -89,150 +131,207 @@ interface SkillMetadata {
 }
 ```
 
-This metadata is what gets injected into the system prompt — **not** the full instructions. Full instructions are only loaded on demand via `getSkill(name)`.
+**Why metadata only?** Loading full skill instructions at startup would:
+1. Increase startup time (file I/O for every skill)
+2. Bloat the system prompt (potentially thousands of tokens per skill)
+3. Cost money on every query, even when the skill isn't needed
 
 `buildSkillMetadataSection()` formats the metadata for the system prompt:
 
 ```
 ## Available Skills
 
-- **dcf-valuation**: Performs discounted cash flow (DCF) valuation analysis…
+- **dcf-valuation**: Performs discounted cash flow (DCF) valuation analysis to estimate
+  intrinsic value per share. Use this skill when the user asks for fair value…
 ```
+
+This compact listing tells the LLM: "these skills exist — use them when appropriate." The actual instructions are fetched on demand.
 
 ---
 
-## Skill Tool (`src/tools/skill.ts`)
+## How the Skill Tool Works (`src/tools/skill.ts`)
 
-The `skill` tool is what the LLM calls to retrieve skill instructions:
+The `skill` tool is what the LLM calls to receive skill instructions:
 
 ```typescript
 schema: z.object({
-  skill: z.string(),          // 'dcf-valuation'
-  args:  z.string().optional(), // e.g. 'AAPL' (passed to the skill for context)
+  skill: z.string(),            // e.g., 'dcf-valuation'
+  args:  z.string().optional(), // optional context, e.g., 'AAPL'
 })
 ```
 
-When invoked:
-1. `getSkill(name)` loads the skill from disk (the full instructions).
-2. Relative markdown links in the instructions are resolved to absolute file paths so the agent can call `read_file` on them.
-3. Returns: `## Skill: {name}\n\n{instructions}`.
+When the LLM calls `skill({ skill: 'dcf-valuation', args: 'AAPL' })`:
 
-**Deduplication**: The tool executor checks `scratchpad.hasExecutedSkill(skillName)` before calling the tool. If the skill has already been executed in this query, the call is silently skipped. Each skill runs at most once per query.
+1. **`getSkill('dcf-valuation')`** loads the skill from disk. Full `SKILL.md` instructions are read.
+
+2. **Relative link resolution**: The instructions may reference supporting files:
+   ```markdown
+   Use the WACC table from [sector-wacc.md](sector-wacc.md)
+   ```
+   The skill tool resolves this relative path to an absolute path, replacing it with:
+   ```markdown
+   Use the WACC table from /absolute/path/to/src/skills/dcf/sector-wacc.md
+   ```
+   This tells the LLM the exact path to pass to `read_file` when it needs that data.
+
+3. **Return value**: `## Skill: dcf-valuation\n\n{full Markdown instructions}`
+
+The LLM reads these instructions on the next iteration and follows them step by step, calling the necessary tools (financial data APIs, calculators, etc.) as directed.
+
+**Deduplication**: Before calling the skill tool, `AgentToolExecutor` checks `scratchpad.hasExecutedSkill(skillName)`. If the skill has already run in this query, the call is silently skipped. Each skill runs **at most once per query** — running it twice would just repeat the same instructions and waste tokens.
 
 ---
 
 ## System Prompt Integration
 
-When skills are available, the system prompt includes:
+When skills are discovered, the system prompt includes two additional sections:
 
 ```
 ## Available Skills
 
-- **dcf-valuation**: Performs discounted cash flow (DCF) valuation analysis…
+- **dcf-valuation**: Performs discounted cash flow (DCF) valuation analysis to
+  estimate intrinsic value per share. Use this skill when the user asks for fair
+  value, intrinsic value, DCF, valuation, what is X worth, price target,
+  undervalued, overvalued.
 
 ## Skill Usage Policy
 
-- Check if available skills can help complete the task more effectively
+- Check if any available skills are relevant before proceeding with your own approach
 - When a skill is relevant, invoke it IMMEDIATELY as your first action
-- Skills provide specialized workflows for complex tasks (e.g., DCF valuation)
+- Skills provide specialized, vetted workflows for complex tasks
 - Do not invoke a skill that has already been invoked for the current query
+- Pass the relevant ticker or context as the `args` parameter
 ```
 
-The LLM is instructed to invoke relevant skills **immediately** as the first action. This ensures the workflow instructions are in context before the LLM starts gathering data.
+The "invoke immediately as your first action" instruction ensures the skill's workflow instructions are in the LLM's context **before** it starts gathering data. If the agent gathered data first and then loaded the skill, it might have fetched the wrong data.
 
 ---
 
-## Built-in Skill: DCF Valuation (`src/skills/dcf/SKILL.md`)
+## Built-in Skill: DCF Valuation
 
-The only built-in skill is a detailed DCF (Discounted Cash Flow) valuation workflow.
+**File**: `src/skills/dcf/SKILL.md`
 
-**Trigger keywords** (from description): fair value, intrinsic value, DCF, valuation, "what is X worth", price target, undervalued, overvalued.
+This is the only skill shipped with Dexter. It defines a rigorous 8-step Discounted Cash Flow valuation process based on the Buffett/Munger value investing framework.
 
-### Workflow (8 steps)
+### When It's Invoked
 
-```
-Step 1: Gather financial data
-  - Cash flow history (5 years)
-  - Financial metrics snapshot (market cap, EV, FCF growth, ROIC, D/E)
-  - Balance sheet (debt, cash, shares outstanding)
-  - Analyst estimates (forward EPS for growth cross-validation)
-  - Current price
-  - Company facts (sector → for WACC lookup)
+Trigger keywords from the description: *fair value, intrinsic value, DCF, valuation, what is X worth, price target, undervalued, overvalued*.
 
-Step 2: Calculate FCF growth rate
-  - 5-year FCF CAGR
-  - Cross-validate with: FCF YoY growth, revenue growth, analyst EPS growth
-  - Apply 10-20% haircut to CAGR
-  - Cap at 15% (sustained higher growth is rare)
+### The 8-Step Workflow
 
-Step 3: Estimate WACC
-  - Use sector from company facts → look up base WACC from sector-wacc.md
-  - Default assumptions: risk-free 4%, ERP 5-6%, cost of debt ~4% after-tax
-  - Apply debt-to-equity for capital structure weights
-  - Reasonableness check: WACC should be 2-4% below ROIC
+**Step 1: Gather Financial Data**
+- 5 years of annual free cash flow history (`get_cash_flow_statements`)
+- Financial metrics snapshot: market cap, enterprise value, FCF growth, ROIC, D/E ratio
+- Balance sheet: total debt, cash and equivalents, shares outstanding
+- Analyst estimates for forward EPS (used to cross-validate growth assumptions)
+- Current stock price (for comparison to intrinsic value)
+- Company facts: industry and sector (needed for WACC lookup)
 
-Step 4: Project 5-year FCF
-  - Apply growth rate with 5% annual decay (competitive dynamics)
-  - Terminal value: Gordon Growth Model with 2.5% terminal growth (GDP proxy)
+**Step 2: Calculate FCF Growth Rate**
+- Compute the 5-year FCF CAGR (Compound Annual Growth Rate)
+- Cross-validate with: year-over-year FCF growth, revenue growth, analyst EPS growth
+- Apply a 10-20% conservative haircut to the CAGR
+- Cap the growth rate at 15% (sustained higher growth is historically rare)
 
-Step 5: Calculate present value
-  - Discount all FCFs → sum → Enterprise Value
-  - EV - Net Debt = Equity Value
-  - Equity Value / shares outstanding = Fair Value per Share
+**Step 3: Estimate WACC (Weighted Average Cost of Capital)**
+- Look up the sector in `sector-wacc.md` (via `read_file`) for the base WACC range
+- Default assumptions: risk-free rate 4%, equity risk premium 5-6%, cost of debt ~4% after-tax
+- Apply the company's actual D/E ratio for capital structure weights
+- Run a reasonableness check: WACC should be 2-4% below ROIC (good businesses earn more than their cost of capital)
 
-Step 6: Sensitivity analysis
-  - 3×3 matrix: WACC (base ±1%) vs terminal growth (2.0%, 2.5%, 3.0%)
+**Step 4: Project 5-Year Free Cash Flow**
+- Apply the growth rate to each year, with a 5% annual decay (competitive dynamics erode advantages)
+- Calculate terminal value using Gordon Growth Model with 2.5% terminal growth (GDP proxy)
 
-Step 7: Validate
-  - Calculated EV within 30% of reported enterprise_value
-  - Terminal value 50-80% of total EV
-  - FCF/share × 15-25 as rough per-share sanity check
+**Step 5: Calculate Present Value**
+- Discount all projected FCFs back to today using WACC
+- Sum discounted FCFs → Enterprise Value
+- Enterprise Value − Net Debt = Equity Value
+- Equity Value ÷ Shares Outstanding = **Intrinsic Value Per Share**
 
-Step 8: Present results
-  - Valuation summary (current price vs fair value, upside %)
-  - Key inputs table (all assumptions + sources)
-  - 5-year FCF projection table with PVs
-  - 3×3 sensitivity matrix
-  - Caveats (DCF limitations + company-specific risks)
-```
+**Step 6: Sensitivity Analysis**
+- Build a 3×3 matrix: WACC (base ±1%) vs terminal growth (2.0%, 2.5%, 3.0%)
+- This produces 9 fair value estimates showing the range of outcomes under different assumptions
 
-### Supporting file: `sector-wacc.md`
+**Step 7: Validate the Results**
+- Calculated EV should be within 30% of the reported enterprise value (sanity check)
+- Terminal value should be 50-80% of total EV (typical DCF proportion)
+- FCF/share × 15-25 as a quick per-share sanity check
 
-`src/skills/dcf/sector-wacc.md` is a reference table mapping sectors to WACC ranges, adjustment factors, and notes. The skill instructions reference it with a relative markdown link:
+**Step 8: Present Results**
+- Valuation summary: current price vs fair value, upside/downside percentage
+- Key inputs table: all assumptions with sources
+- 5-year FCF projection table with present values
+- 3×3 sensitivity matrix
+- Caveats: DCF limitations, model-specific risks, key assumptions
+
+### Supporting File: `sector-wacc.md`
+
+`src/skills/dcf/sector-wacc.md` is a reference table that maps industry sectors to appropriate WACC ranges. The skill uses a relative link:
 
 ```markdown
-[sector-wacc.md](sector-wacc.md)
+For the WACC base, read the sector-wacc reference: [sector-wacc.md](sector-wacc.md)
 ```
 
-When the skill tool resolves this link to an absolute path, the agent can call `read_file` to retrieve the WACC table. This is a clean pattern for skills that need supporting data without hardcoding it in the instructions.
+The skill tool resolves this relative link to an absolute path, so the agent can call:
+```typescript
+read_file({ path: '/absolute/path/to/src/skills/dcf/sector-wacc.md' })
+```
+
+This pattern — skills referencing supporting data files via relative markdown links — is how you add lookup tables, reference data, or decision trees to a skill without embedding them in the instructions themselves.
 
 ---
 
-## Types (`src/skills/types.ts`)
+## TypeScript Types (`src/skills/types.ts`)
 
 ```typescript
+// Where a skill came from
 type SkillSource = 'builtin' | 'user' | 'project';
 
+// What's loaded at startup (just enough to put in the system prompt)
 interface SkillMetadata {
   name: string;
   description: string;
   source: SkillSource;
 }
 
+// What's loaded when a skill is invoked (includes full instructions)
 interface Skill extends SkillMetadata {
-  path: string;
-  instructions: string;  // Markdown body after frontmatter
+  path: string;          // Absolute filesystem path to the SKILL.md file
+  instructions: string;  // The Markdown body after the YAML frontmatter
 }
 ```
 
 ---
 
-## Adding a New Skill
+## Adding Your Own Skill (Step-by-Step)
 
-1. Create `src/skills/{slug}/SKILL.md` with the YAML frontmatter and workflow instructions.
-2. Optionally add supporting reference files in the same directory (e.g., reference tables).
-3. That's it — the registry discovers the skill automatically on next startup.
+### Option A: Add a Built-in Skill (for all users)
 
-For user-specific or project-specific overrides:
-- User: `~/.dexter/skills/{slug}/SKILL.md`
-- Project: `./.dexter/skills/{slug}/SKILL.md`
+1. Create a directory: `src/skills/{slug}/`
+2. Create `src/skills/{slug}/SKILL.md` with the YAML frontmatter and Markdown body
+3. Optionally add supporting reference files (tables, reference data) in the same directory
+4. Restart Dexter — the skill is automatically discovered at startup
+
+### Option B: Add a Personal Skill (just for you)
+
+1. Create the directory: `~/.dexter/skills/{slug}/`
+2. Create `~/.dexter/skills/{slug}/SKILL.md`
+3. Restart Dexter
+
+### Option C: Override a Built-in Skill (for a specific project)
+
+1. Create `.dexter/skills/{slug}/SKILL.md` in your project directory
+2. Use the same `name` as the skill you want to override
+3. Restart Dexter — the project skill takes priority
+
+### Writing Good Skill Instructions
+
+Tips for writing effective skill Markdown:
+
+1. **Use numbered steps** — the LLM follows sequential instructions well
+2. **Specify exact tool calls** — name the tools and fields explicitly
+3. **Add validation checkpoints** — tell the LLM what to check before proceeding
+4. **Include the output format** — describe exactly what the final answer should contain
+5. **Add caveats and error handling** — what should the LLM do if data is missing?
+6. **Reference supporting files** for large tables (WACC tables, coefficient tables, etc.) rather than embedding them in the skill body
